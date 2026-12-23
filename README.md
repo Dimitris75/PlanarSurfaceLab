@@ -19,7 +19,7 @@ Through the Addon Manager, as a custom repository:
 
 1. **Edit → Preferences → Addon Manager**: under Custom repositories, press
    **+** and enter
-   - Repository URL: `https://github.com/YOUR-ACCOUNT/PlanarSurfaceLab`
+   - Repository URL: `https://github.com/Dimitris75/PlanarSurfaceLab`
    - Branch: `main`
 2. Restart FreeCAD, open **Tools → Addon Manager**, find **Planar Surface Lab**
    and install it.
