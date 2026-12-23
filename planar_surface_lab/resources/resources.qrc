@@ -1,0 +1,7 @@
+<!DOCTYPE RCC>
+<RCC version="1.0">
+  <qresource prefix="/icons">
+    <file alias="PlanarSurfaceLab.svg">icons/PlanarSurfaceLab.svg</file>
+    <file alias="PlanarSurfaceLabSelections.svg">icons/PlanarSurfaceLabSelections.svg</file>
+  </qresource>
+</RCC>

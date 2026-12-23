@@ -1,0 +1,645 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-FileCopyrightText: 2025 Dimitrios Pana <dimitriospana75@gmail.com>
+# SPDX-FileNotice: Part of the FreeCAD project.
+
+################################################################################
+#                                                                              #
+#   FreeCAD is free software: you can redistribute it and/or modify            #
+#   it under the terms of the GNU Lesser General Public License as             #
+#   published by the Free Software Foundation, either version 2.1              #
+#   of the License, or (at your option) any later version.                     #
+#                                                                              #
+#   FreeCAD is distributed in the hope that it will be useful,                 #
+#   but WITHOUT ANY WARRANTY; without even the implied warranty                #
+#   of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.                    #
+#   See the GNU Lesser General Public License for more details.                #
+#                                                                              #
+#   You should have received a copy of the GNU Lesser General Public           #
+#   License along with FreeCAD. If not, see https://www.gnu.org/licenses       #
+#                                                                              #
+################################################################################
+
+"""
+2D Pattern Generation Engine for the 3D Surface Operation.
+
+This module is the single source of truth for creating 2D toolpath coordinates
+for all pattern-based strategies (Line, ZigZag, Circular, Spiral, Offset).
+
+It serves two primary roles:
+1.  **C++ Bridge:** It acts as the high-performance bridge to the compiled C++
+    `surface_generator` module, which instantly generates and clips the raw
+    coordinates for linear and radial patterns.
+2.  **Offset Generator:** It contains the pure Python implementation for the
+    'Offset' pattern, which relies on OpenCASCADE's robust offsetting engine
+    via `PathUtils`.
+
+The functions in this module return lists of 2D (x,y,z=0) coordinates that
+are ready to be projected onto the 3D model by the OCL drop-cutter engine.
+"""
+
+import math
+import numpy as np
+import Path
+import Part
+import FreeCAD
+
+try:
+    import surface_generator as _pattern_cpp
+
+    Path.Log.info("Successfully loaded C++ surface generator module.")
+except ImportError as e:
+    Path.Log.critical("Failed to load the critical C++ surface generator module!")
+    Path.Log.critical("The 3D Surface operation will be non-functional.")
+    Path.Log.critical(f"Error details: {e}")
+    # Re-raise the error to halt module loading.
+    raise
+
+__title__ = "Surface Scan Pattern Generator"
+__author__ = "sliptonic (Brad Collette)"
+__url__ = "https://www.freecad.org"
+
+if False:
+    Path.Log.setLevel(Path.Log.Level.DEBUG, Path.Log.thisModule())
+    Path.Log.trackModule(Path.Log.thisModule())
+else:
+    Path.Log.setLevel(Path.Log.Level.INFO, Path.Log.thisModule())
+
+
+# ---------------------------------------------------------------------------
+# Bounding-box helper
+# ---------------------------------------------------------------------------
+
+
+class BBox:
+    """Lightweight axis-aligned bounding box for scan generation.
+
+    Accepts either keyword arguments or a FreeCAD BoundBox-like object
+    via the ``from_bbox`` class method.
+    """
+
+    __slots__ = ("xmin", "xmax", "ymin", "ymax")
+
+    def __init__(self, xmin, xmax, ymin, ymax):
+        self.xmin = float(xmin)
+        self.xmax = float(xmax)
+        self.ymin = float(ymin)
+        self.ymax = float(ymax)
+
+    @classmethod
+    def from_bbox(cls, bb):
+        """Create from a FreeCAD ``BoundBox`` (or any object with
+        XMin/XMax/YMin/YMax attributes)."""
+        return cls(bb.XMin, bb.XMax, bb.YMin, bb.YMax)
+
+    @property
+    def x_length(self):
+        return self.xmax - self.xmin
+
+    @property
+    def y_length(self):
+        return self.ymax - self.ymin
+
+    @property
+    def center(self):
+        return (
+            (self.xmin + self.xmax) / 2.0,
+            (self.ymin + self.ymax) / 2.0,
+        )
+
+    @property
+    def diagonal(self):
+        return math.hypot(self.x_length, self.y_length)
+
+
+# ---------------------------------------------------------------------------
+# Operation Data Extraction
+# ---------------------------------------------------------------------------
+
+
+def _extract_elements(link_list, label, kind=Part.Face):
+    """Return the sub-elements of type *kind* (Part.Face, Part.Edge)
+    referenced by a (object, subnames) link list. Others are skipped."""
+    elements = []
+    for base, subs in link_list or []:
+        for sub in subs:
+            if not sub:
+                Path.Log.debug(
+                    f"surface_pattern.{label}: skipping empty sub-element for whole object"
+                )
+                continue
+            try:
+                shape = base.Shape.getElement(sub)
+            except Exception as e:
+                Path.Log.debug(f"surface_pattern.{label}: {base.Label}.{sub}: {e}")
+                continue
+            if shape and isinstance(shape, kind):
+                elements.append(shape)
+    return elements
+
+
+def _drop_avoided(base_property, avoid_property):
+    """
+    The Base links without the sub-elements also in Avoid, matched by object
+    and sub-element name (see split_selected_features), and how many were
+    dropped.
+    """
+    avoided = {(base.Name, sub) for base, subs in avoid_property or [] for sub in subs}
+    kept_links, dropped = [], 0
+    for base, subs in base_property or []:
+        kept = tuple(sub for sub in subs if (base.Name, sub) not in avoided)
+        dropped += len(subs) - len(kept)
+        if kept:
+            kept_links.append((base, kept))
+    return kept_links, dropped
+
+
+def split_selected_features(base_property, avoid_property):
+    """
+    Extracts the faces to machine and the faces to avoid.
+
+    The two lists come from separate link properties: ``Base`` defines what is
+    machined and ``AvoidGeometry`` what must not be cut, so neither the order nor
+    the length of the Base list carries any meaning.
+
+    A face present in both lists is treated as avoided: avoiding is the safe
+    interpretation of a contradictory selection. Faces are matched by object
+    and sub-element name, not by geometry: under a 3+2 rotation, Base and
+    Avoid hold separately transformed copies of the model, so the same face
+    is never isSame() across the two lists.
+
+    Args:
+        base_property (list): (object, subnames) tuples of the faces to machine.
+            Empty means "machine the whole model".
+        avoid_property (list): (object, subnames) tuples of the faces to avoid.
+
+    Returns:
+        tuple: (cutting_faces, avoid_faces)
+    """
+    # Drop Base faces that are also in Avoid Geometry, by name
+    base_kept, dropped = _drop_avoided(base_property, avoid_property)
+    if dropped:
+        Path.Log.warning(
+            f"{dropped} face(s) are in both Base Geometry and Avoid Geometry; they will be avoided."
+        )
+
+    cutting_faces = _extract_elements(base_kept, "split_selected_features[Base]")
+    avoid_faces = _extract_elements(avoid_property, "split_selected_features[Avoid]")
+
+    Path.Log.debug(
+        "surface_pattern.split_selected_features: {} cut, {} avoid faces".format(
+            len(cutting_faces), len(avoid_faces)
+        )
+    )
+
+    return cutting_faces, avoid_faces
+
+
+def split_selected_edges(base_property, avoid_property):
+    """
+    Extracts the selected edges: Base edges outline areas to machine, Avoid
+    edges keep-out areas (as closed loops, see
+    surface_boundary.edge_loop_regions).
+
+    An edge in both lists is treated as avoided, matched by name like the
+    faces (see split_selected_features).
+
+    Args:
+        base_property (list): (object, subnames) tuples of the Base selection.
+        avoid_property (list): (object, subnames) tuples of the Avoid selection.
+
+    Returns:
+        tuple: (cutting_edges, avoid_edges)
+    """
+    base_kept, _ = _drop_avoided(base_property, avoid_property)
+    cutting_edges = _extract_elements(base_kept, "split_selected_edges[Base]", Part.Edge)
+    avoid_edges = _extract_elements(avoid_property, "split_selected_edges[Avoid]", Part.Edge)
+    return cutting_edges, avoid_edges
+
+
+def group_features(faces_to_group, handle_mode):
+    """
+    Groups a list of faces based on the requested strategy.
+
+    This is a pure utility function that takes a list of faces and returns a
+    list of face-groups to be processed by the main operation loop.
+
+    Args:
+        faces_to_group (list): The definitive list of Part.Face objects to process.
+        handle_mode (str): The user's selection ("Individually" or "Collectively").
+
+    Returns:
+        list: A list of lists, e.g., `[[f1, f2]]` for collective or `[[f1], [f2]]` for individual.
+    """
+    if handle_mode == "Individually" and faces_to_group:
+        Path.Log.debug(f"Preparing to process {len(faces_to_group)} features individually.")
+        return [[face] for face in faces_to_group]
+    else:
+        # Default to collective mode for safety and for the "whole model" case
+        if len(faces_to_group) > 1:
+            Path.Log.debug("Preparing to process all selected features collectively.")
+        return [faces_to_group]
+
+
+# ---------------------------------------------------------------------------
+# Scan lines reconstruction C++
+# ---------------------------------------------------------------------------
+
+
+def reconstruct_scan_lines(flat_points, gap_threshold):
+    """
+    Reconstructs a flat list of 3D points back into continuous toolpath segments.
+
+    OCL's PathDropCutter returns a single, continuous stream of points. This helper
+    function intelligently groups those points back into discrete scan lines by detecting
+    large "jumps" (rapids) where the tool lifted and moved to a new cutting area.
+
+    Delegates to the compiled C++ implementation — this is a tight per-point
+    loop over what can be a very large flat point stream.
+
+    Args:
+        flat_points (list): A flat list of (x, y, z) tuples from the OCL engine.
+        gap_threshold (float): The minimum distance between two points to be considered a "jump".
+                               Typically set to a value slightly larger than the sample_interval.
+
+    Returns:
+        list: A nested list of scan lines, where each line is a list of continuous
+              (x, y, z) tuples.
+    """
+    if not flat_points:
+        return []
+
+    return _pattern_cpp.reconstruct_scan_lines_cpp(flat_points, gap_threshold)
+
+
+# ---------------------------------------------------------------------------
+# Pattern Generators & C++ Bridge
+# ---------------------------------------------------------------------------
+
+
+def _extract_polygons_from_face(boundary_face, tolerance=0.005):
+    """
+    Converts the wires of a Part.Face into raw 2D point arrays for the C++ Ray-Caster.
+
+    This function takes the mathematical boundaries computed by OpenCASCADE and discretizes
+    them into a dense array of[x, y] coordinates. This prepares the boundary data in a format
+    that can be instantly passed across the SWIG/PyBind boundary into C++ without heavy objects.
+
+    Args:
+        boundary_face (Part.Face): The 2D boundary mask generated by surface_boundary.
+        tolerance (float): The LinearDeflection accuracy. A tighter tolerance creates
+                           smoother polygons, guaranteeing precision when C++ snaps to the edge.
+
+    Returns:
+        list: A nested list of polygons in the format [[[x1, y1], [x2, y2], ...], ...]
+    """
+    polygons = []
+    if not boundary_face:
+        return polygons
+
+    for wire in boundary_face.Wires:
+        # Use high precision to ensure the C++ ray-caster sees a perfectly smooth curve
+        pts = wire.discretize(Deflection=tolerance)
+        poly = [[p.x, p.y] for p in pts]
+        if len(poly) > 2:
+            polygons.append(poly)
+
+    return polygons
+
+
+def fast_generate_pattern(
+    pattern_type,
+    bbox,
+    center,
+    stepover,
+    sample_interval,
+    angle,
+    is_zigzag,
+    reversed_pattern,
+    climb,
+    boundary_face,
+    tolerance=0.005,
+):
+    """
+    Bridges Python to the ultrafast C++ generation and clipping module.
+
+    This acts as the master router for Line, ZigZag, Circular, and Spiral patterns. It
+    extracts the boundaries, forwards all mathematical parameters to the compiled C++ engine,
+    and returns perfectly clipped, high-resolution scan lines.
+
+    Args:
+        pattern_type (str): The requested pattern ("Line", "ZigZag", "Circular", "Spiral", etc.)
+        bbox (BBox): The axis-aligned boundary limits of the operation.
+        center (tuple): The (X, Y) origin point for radial patterns (Circular/Spiral).
+        stepover (float): The distance between adjacent toolpaths in mm.
+        sample_interval (float): The requested distance between points along a continuous path segment.
+        angle (float): The rotation angle in degrees (used by Line/ZigZag).
+        is_zigzag (bool): True if the tool should continuously alternate direction.
+        reversed_pattern (bool): True if the toolpath order should be flipped (e.g., Outside-In).
+        boundary_face (Part.Face): The 2D mask used to clip the toolpaths.
+        tolerance (float): The mesh accuracy tolerance for polygon extraction.
+
+    Returns:
+        list: A nested list of successfully clipped and ordered scan lines, where each line
+              is a list of (x, y, z) tuples.
+    """
+    if stepover <= 0.0:
+        Path.Log.error(
+            f"fast_generate_pattern: stepover must be positive, got {stepover}. "
+            "Check the StepOver percentage and tool diameter."
+        )
+        return []
+
+    polys = _extract_polygons_from_face(boundary_face, tolerance)
+
+    if pattern_type in ("Line", "ZigZag"):
+        # C++ now returns just the clipped endpoints for maximum OCL performance
+        return _pattern_cpp.generate_linear_pattern_cpp(
+            bbox.xmin,
+            bbox.xmax,
+            bbox.ymin,
+            bbox.ymax,
+            stepover,
+            angle,
+            is_zigzag,
+            reversed_pattern,
+            polys,
+        )
+
+    elif pattern_type in ("Circular", "CircularZigZag"):
+        # C++ calculates the exact distance to the furthest corner dynamically
+        return _pattern_cpp.generate_circular_pattern_cpp(
+            bbox.xmin,
+            bbox.xmax,
+            bbox.ymin,
+            bbox.ymax,
+            center[0],
+            center[1],
+            stepover,
+            sample_interval,
+            is_zigzag,
+            reversed_pattern,
+            polys,
+        )
+
+    elif pattern_type == "Spiral":
+        # C++ calculates the exact distance to the furthest corner dynamically
+        return _pattern_cpp.generate_spiral_pattern_cpp(
+            bbox.xmin,
+            bbox.xmax,
+            bbox.ymin,
+            bbox.ymax,
+            center[0],
+            center[1],
+            stepover,
+            sample_interval,
+            reversed_pattern,
+            polys,
+        )
+
+    return []
+
+
+# ---------------------------------------------------------------------------
+# Offset Pattern Generator
+# ---------------------------------------------------------------------------
+
+
+def _ring_points(wire, sample_interval, start_point=None):
+    """Points along a ring every sample_interval (or a little less), as (x, y)
+    tuples in the wire's direction. A closed ring starts at its point nearest
+    to start_point and ends where it began.
+
+    Part.Wire.discretize(Distance=...), and rebuilding a wire to move its start,
+    both slow down sharply on rings made of many short edges, as offsets of
+    polygon boundaries are. So the wire is discretized once by deflection, and
+    its points are resampled evenly along it with numpy.
+    """
+    points = np.asarray([(p.x, p.y) for p in wire.discretize(Deflection=0.001)], dtype=float)
+
+    if len(points) < 2:
+        return []
+
+    if wire.isClosed():
+        # Drop the closing point; it is added back once the ring is rotated.
+        if np.hypot(*(points[0] - points[-1])) < 1e-6:
+            points = points[:-1]
+
+        # Start at the point nearest to the tool. On a small ring any start will
+        # do. The boundary is flat, so Z does not matter.
+        if start_point is not None and wire.BoundBox.DiagonalLength > 2.0:
+            dx = points[:, 0] - start_point.x
+            dy = points[:, 1] - start_point.y
+            points = np.roll(points, -int(np.argmin(dx * dx + dy * dy)), axis=0)
+
+        points = np.vstack([points, points[:1]])
+
+    # Resample evenly along the ring's length.
+    along = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(points, axis=0).T))])
+    length = along[-1]
+
+    if length <= 0.0:
+        return []
+
+    count = max(int(np.ceil(length / sample_interval)) + 1, 2)
+    spaced = np.linspace(0.0, length, count)
+    xs = np.interp(spaced, along, points[:, 0])
+    ys = np.interp(spaced, along, points[:, 1])
+
+    return list(zip(xs.tolist(), ys.tolist()))
+
+
+def _collect_offset_levels(face, stepover, tool_diam):
+    """
+    Steps a Path.Area offset inward over `face` until it collapses, returning
+    one list of (wire, xy_center) per step. Raw collection only — no
+    discretizing, no ordering.
+    """
+    offset_engine = Path.Area()
+    offset_engine.setParams(Tolerance=0.01)
+    offset_engine.add(face)
+
+    min_path_length = tool_diam
+    current_offset = -0.005
+    levels = []
+
+    while True:
+        offset_engine.setParams(Offset=current_offset)
+        try:
+            offset_shape = offset_engine.getShape()
+        except Exception as e:
+            Path.Log.debug(f"generate_offset_scan_lines: Offset layer failed: {e}.")
+            break
+
+        if not offset_shape or offset_shape.isNull() or len(offset_shape.Wires) == 0:
+            break
+
+        level_wires = []
+        for wire in offset_shape.Wires:
+            if wire.Length < min_path_length:
+                continue
+            bb = wire.BoundBox
+            level_wires.append((wire, FreeCAD.Vector(bb.Center.x, bb.Center.y, 0.0)))
+
+        if not level_wires:
+            break
+
+        levels.append(level_wires)
+        current_offset -= stepover
+
+    return levels
+
+
+def _chain_wires_into_zones(levels, sample_interval, stepover):
+    """
+    Groups wires across offset levels into zones (e.g. the outer boundary's
+    shrinking sequence, or one hole's growing sequence) by nearest XY-center
+    proximity. Heuristic, not exact topology tracking — Path.Area doesn't
+    expose wire lineage through splits/merges.
+    """
+    max_chain_gap = max(sample_interval, stepover) * 4.0
+
+    chains = [[w] for w in levels[0]]
+    chain_last_level = [0] * len(chains)
+
+    for level_idx in range(1, len(levels)):
+        unmatched = list(levels[level_idx])
+        for chain_pos, chain in enumerate(chains):
+            if chain_last_level[chain_pos] != level_idx - 1 or not unmatched:
+                continue
+            _, last_center = chain[-1]
+            nearest = min(unmatched, key=lambda w: (w[1] - last_center).Length)
+            if (nearest[1] - last_center).Length <= max_chain_gap:
+                chain.append(nearest)
+                chain_last_level[chain_pos] = level_idx
+                unmatched.remove(nearest)
+        for w in unmatched:
+            chains.append([w])
+            chain_last_level.append(level_idx)
+
+    return chains
+
+
+def _emit_zones_nearest_neighbor(chains, sample_interval, climb, current_start_pt):
+    """
+    Visits zones nearest-neighbor from the tool's current position, emitting
+    each zone's rings fully (outer-most to inner-most) before moving to the
+    next. Returns (line_points list, new current_start_pt).
+    """
+    region_lines = []
+    remaining = list(chains)
+
+    while remaining:
+        if current_start_pt is None:
+            # No established position yet — default to the outer boundary's
+            # zone (largest bounding box at level 0).
+            chain = max(remaining, key=lambda c: c[0][0].BoundBox.DiagonalLength)
+        else:
+            chain = min(remaining, key=lambda c: (c[0][1] - current_start_pt).Length)
+        remaining.remove(chain)
+
+        for wire, _center in chain:
+            pts = _ring_points(wire, sample_interval, current_start_pt)
+            if len(pts) < 2:
+                continue
+            if climb:
+                pts.reverse()
+
+            current_start_pt = FreeCAD.Vector(pts[-1][0], pts[-1][1], 0.0)
+            region_lines.append([(x, y, 0.0) for x, y in pts])
+
+    return region_lines, current_start_pt
+
+
+def _offset_rings_for_region(
+    face, stepover, tool_diam, sample_interval, climb, current_start_pt=None
+):
+    """
+    Generates concentric offset rings for one connected region (outer
+    boundary + any holes), keeping each hole's rings and the outer
+    boundary's rings grouped into their own zones instead of interleaving
+    them at every offset step. See _collect_offset_levels,
+    _chain_wires_into_zones, and _emit_zones_nearest_neighbor for the three
+    stages.
+
+    Returns:
+        tuple: (list of line_points lists for this region, the new current_start_pt)
+    """
+    levels = _collect_offset_levels(face, stepover, tool_diam)
+    if not levels:
+        return [], current_start_pt
+
+    chains = _chain_wires_into_zones(levels, sample_interval, stepover)
+    return _emit_zones_nearest_neighbor(chains, sample_interval, climb, current_start_pt)
+
+
+def generate_offset_scan_lines(
+    boundary_face, stepover, tool_diam, sample_interval, reversed_pattern=False, climb=False
+):
+    """
+    Generates concentric toolpath rings that progressively shrink inwards from a boundary,
+    using Path.Area() to repeatedly collapse the boundary geometry by the stepover amount.
+
+    Pipeline: split boundary_face into disjoint regions -> visit regions nearest-neighbor,
+    each fully cleared via _offset_rings_for_region (collect levels -> chain into zones ->
+    emit zones nearest-neighbor) -> optionally reverse the whole sequence.
+
+    Args:
+        boundary_face (Part.Face): The outermost boundary mask to shrink.
+        stepover (float): The radial distance to shrink the geometry for each subsequent pass.
+        tool_diam (float): The diameter of the tool.
+        sample_interval (float): The distance between points along the resulting rings.
+        reversed_pattern (bool): If True, cuts from the inside out (reverses the ring order).
+
+    Returns:
+        list: A nested list of scan lines, where each line is a list of (x, y, z) tuples
+              forming an offset ring.
+    """
+    if boundary_face is None or boundary_face.isNull():
+        return []
+
+    if stepover <= 0.0:
+        Path.Log.error(
+            f"generate_offset_scan_lines: stepover must be positive, got {stepover}. "
+            "Check the StepOver percentage and tool diameter."
+        )
+        return []
+
+    try:
+        cleaned_face = boundary_face.removeSplitter()
+        if cleaned_face and not cleaned_face.isNull():
+            boundary_face = cleaned_face
+    except Exception as e:
+        Path.Log.debug(f"generate_offset_scan_lines: removeSplitter ignored: {e}")
+
+    # .Faces splits any disjoint regions apart; for the common single-region
+    # case it just returns [boundary_face] unchanged.
+    regions = list(boundary_face.Faces)
+
+    if len(regions) > 1:
+        Path.Log.debug(
+            f"generate_offset_scan_lines: boundary is {len(regions)} disjoint region(s); "
+            "clearing each fully before moving to the next."
+        )
+        regions.sort(key=lambda f: f.BoundBox.DiagonalLength, reverse=True)
+
+    offset_lines = []
+    current_start_pt = None
+
+    while regions:
+        if current_start_pt is None:
+            region = regions.pop(0)
+        else:
+            # Nearest remaining region to the tool's last position; the exact
+            # entry point is refined afterwards by _ring_points.
+            region = min(regions, key=lambda f: (f.BoundBox.Center - current_start_pt).Length)
+            regions.remove(region)
+
+        region_lines, current_start_pt = _offset_rings_for_region(
+            region, stepover, tool_diam, sample_interval, climb, current_start_pt
+        )
+        offset_lines.extend(region_lines)
+
+    if reversed_pattern:
+        offset_lines.reverse()
+
+    return offset_lines
