@@ -13,8 +13,9 @@ class PlanarSurfaceLabManipulator:
     """Puts CAM_PlanarSurfaceLab in CAM's operations toolbar and menu."""
 
     def _cam_active(self):
-        workbench = FreeCADGui.activeWorkbench()
-        if workbench is None or workbench.name() != "CAMWorkbench":
+        # By its class: FreeCAD calls the manipulator while a workbench is
+        # still being set up, before its name() works
+        if type(FreeCADGui.activeWorkbench()).__name__ != "CAMWorkbench":
             return False
         # The CAM workbench is loaded now: registering the command can import it
         import planar_surface_lab.gui  # noqa: F401
