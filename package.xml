@@ -2,7 +2,7 @@
 <package format="1" xmlns="https://wiki.freecad.org/Package_Metadata">
   <name>Planar Surface Lab</name>
   <description>Experimental Planar Surface operation for the CAM workbench: a test ground for features that are not in FreeCAD yet.</description>
-  <version>0.1.0</version>
+  <version>0.1.1</version>
   <date>2026-12-23</date>
   <maintainer email="noreply@example.invalid">Dimitris75</maintainer>
   <license file="LICENSE">LGPL-2.1-or-later</license>
