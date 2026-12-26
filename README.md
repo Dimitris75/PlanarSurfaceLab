@@ -33,6 +33,8 @@ In the CAM workbench: **Planar Surface (Lab)**, in the New Operations toolbar
 and in the CAM menu next to the 3D operations. The operation is labelled
 `PlanarSurfaceLab` in the tree.
 
+User Manual - https://forum.freecad.org/uploads/short-url/pN6Vg0dHAJuLzXlWxagrHi6OexP.pdf
+
 ## Tests
 
 In the Test workbench, or from a shell:
