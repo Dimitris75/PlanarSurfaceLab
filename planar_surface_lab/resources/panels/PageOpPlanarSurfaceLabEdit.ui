@@ -449,6 +449,13 @@ Does not affect the toolpath point spacing (Sample Interval).</string>
         </property>
        </widget>
       </item>
+      <item row="6" column="0">
+       <widget class="QCheckBox" name="useRestMachining">
+        <property name="text">
+         <string>Use rest machining</string>
+        </property>
+       </widget>
+      </item>
      </layout>
     </widget>
    </item>
@@ -894,6 +901,7 @@ Does not affect the toolpath point spacing (Sample Interval).</string>
   <tabstop>clearPlanarOnly</tabstop>
   <tabstop>cutPatternReversed</tabstop>
   <tabstop>cutPatternAngle</tabstop>
+  <tabstop>useRestMachining</tabstop>
   <tabstop>adaptivePatternGroup</tabstop>
   <tabstop>adaptivePatternAccuracy</tabstop>
   <tabstop>liftDistance</tabstop>

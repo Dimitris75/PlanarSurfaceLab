@@ -130,6 +130,7 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
         tuples.append(("clearPlanarOnly", "ClearPlanarOnly"))
         tuples.append(("ignoreOuter", "IgnoreOuter"))
         tuples.append(("useStartPoint", "UseStartPoint"))
+        tuples.append(("useRestMachining", "UseRestMachining"))
         tuples.append(("keepToolDown", "KeepToolDown"))
         tuples.append(("optimizeEnabled", "OptimizeLinearPaths"))
         tuples.append(("adaptivePatternAccuracy", "AdaptiveAccuracy"))
@@ -231,6 +232,9 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
 
         if obj.BoundaryOutline != self.form.boundaryOutline.isChecked():
             obj.BoundaryOutline = self.form.boundaryOutline.isChecked()
+
+        if obj.UseRestMachining != self.form.useRestMachining.isChecked():
+            obj.UseRestMachining = self.form.useRestMachining.isChecked()
 
         if obj.UseStartPoint != self.form.useStartPoint.isChecked():
             obj.UseStartPoint = self.form.useStartPoint.isChecked()
@@ -359,6 +363,11 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
         else:
             self.form.useStartPoint.setCheckState(QtCore.Qt.Unchecked)
 
+        if obj.UseRestMachining:
+            self.form.useRestMachining.setCheckState(QtCore.Qt.Checked)
+        else:
+            self.form.useRestMachining.setCheckState(QtCore.Qt.Unchecked)
+
         # -- Optimization --
         if obj.OptimizeLinearPaths:
             self.form.optimizeEnabled.setCheckState(QtCore.Qt.Checked)
@@ -475,6 +484,7 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
             signals.append(self.form.clearPlanarOnly.checkStateChanged)
             signals.append(self.form.ignoreOuter.checkStateChanged)
             signals.append(self.form.useStartPoint.checkStateChanged)
+            signals.append(self.form.useRestMachining.checkStateChanged)
             # -- Optimization --
             signals.append(self.form.keepToolDown.checkStateChanged)
             signals.append(self.form.optimizeEnabled.checkStateChanged)
@@ -491,6 +501,7 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
             signals.append(self.form.clearPlanarOnly.stateChanged)
             signals.append(self.form.ignoreOuter.stateChanged)
             signals.append(self.form.useStartPoint.stateChanged)
+            signals.append(self.form.useRestMachining.stateChanged)
             # -- Optimization --
             signals.append(self.form.keepToolDown.stateChanged)
             signals.append(self.form.optimizeEnabled.stateChanged)
@@ -687,6 +698,7 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
         self.form.clearPlanarOnly.setVisible(is_zlevel)
         self.form.ignoreOuter.setVisible(is_zlevel)
         self.form.useStartPoint.setVisible(is_zlevel)
+        self.form.useRestMachining.setVisible(is_zlevel)
 
         # Surface Scan specific checkboxes
 

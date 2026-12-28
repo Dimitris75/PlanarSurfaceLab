@@ -56,6 +56,7 @@ from PySide.QtCore import QT_TRANSLATE_NOOP
 
 import Path
 import Path.Base.Util as PathUtil
+import Path.Dressup.Utils as PathDressup
 import Path.Op.Base as PathOp
 from planar_surface_lab.generator import (
     surface_boundary,
@@ -748,6 +749,60 @@ class ObjectSurface(PathOp.ObjectOp):
                     "fillet step over. Zero runs to the ends.",
                 ),
             ),
+            # -- Rest machining --
+            (
+                "App::PropertyBool",
+                "UseRestMachining",
+                "Rest Machining",
+                QT_TRANSLATE_NOOP(
+                    "App::Property",
+                    "Z-Level Hybrid: cut only the material that the previous Z-Level Hybrid "
+                    "operations of this Job left.",
+                ),
+            ),
+            # What the last Z-Level Hybrid run cut (hidden)
+            (
+                "App::PropertyDistance",
+                "RestStartDepth",
+                "Rest Machining",
+                QT_TRANSLATE_NOOP("App::Property", "Start Depth of the last Z-Level Hybrid run."),
+            ),
+            (
+                "App::PropertyDistance",
+                "RestFinalDepth",
+                "Rest Machining",
+                QT_TRANSLATE_NOOP("App::Property", "Final Depth of the last Z-Level Hybrid run."),
+            ),
+            (
+                "App::PropertyDistance",
+                "RestStepDown",
+                "Rest Machining",
+                QT_TRANSLATE_NOOP("App::Property", "Step Down of the last Z-Level Hybrid run."),
+            ),
+            (
+                "App::PropertyDistance",
+                "RestToolRadius",
+                "Rest Machining",
+                QT_TRANSLATE_NOOP("App::Property", "Tool radius of the last Z-Level Hybrid run."),
+            ),
+            (
+                "App::PropertyDistance",
+                "RestCornerRadius",
+                "Rest Machining",
+                QT_TRANSLATE_NOOP(
+                    "App::Property", "Tool corner radius of the last Z-Level Hybrid run."
+                ),
+            ),
+            (
+                "Part::PropertyPartShape",
+                "RestMasks",
+                "Rest Machining",
+                QT_TRANSLATE_NOOP(
+                    "App::Property",
+                    "Machining masks of the last Z-Level Hybrid run: the area each layer "
+                    "cleared, as flat faces at the layer's height.",
+                ),
+            ),
         ]
 
     @classmethod
@@ -931,6 +986,16 @@ class ObjectSurface(PathOp.ObjectOp):
         # FeatureLocations only brings the Avoid Geometry tab: no locations here
         if hasattr(obj, "Locations"):
             obj.setEditorMode("Locations", hide)
+        for name in (
+            "RestStartDepth",
+            "RestFinalDepth",
+            "RestStepDown",
+            "RestToolRadius",
+            "RestCornerRadius",
+            "RestMasks",
+        ):
+            obj.setEditorMode(name, hide)
+        obj.setEditorMode("UseRestMachining", B)
 
         # Base / Avoid Geometry selection: every strategy. The overlap only
         # applies to Avoid Geometry, the outline only to a Base selection:
@@ -1368,7 +1433,6 @@ class ObjectSurface(PathOp.ObjectOp):
         # selected.
         uses_base_depth = obj.Strategy != "Waterline" and getattr(obj, "Base", None)
         zmin = float("inf")
-
         for base, sublist in self.baseShapes(obj) if uses_base_depth else []:
             for sub in sublist:
                 if sub.startswith(("Edge", "Vertex")):
@@ -1377,7 +1441,6 @@ class ObjectSurface(PathOp.ObjectOp):
                     zmin = min(zmin, base.Shape.getElement(sub).BoundBox.ZMin)
                 except Part.OCCError as e:
                     Path.Log.error(e)
-
         if zmin != float("inf"):
             obj.OpFinalDepth = zmin
         elif self.job:
@@ -1997,7 +2060,14 @@ class ObjectSurface(PathOp.ObjectOp):
             depth_offset,
             wpc,
             start_z=obj.StartDepth.Value,
+            rest_sources=self._restSources(obj, job) if obj.UseRestMachining else None,
         )
+        # Rest machining keeps short contours: what is left is often a corner
+        min_length = surface_zlevel.REST_MIN_PATH if obj.UseRestMachining else tool_diam
+        masks = surface_zlevel.cut_regions(
+            wl_data, obj.CutPatternZLevel, is_adaptive, clear_planar_only, ignore_outer, min_length
+        )
+        self._keepRestData(obj, masks, radius, c_rad)
 
         # 8. Convert to G-Code
         cmds = surface_zlevel.zlevel_hybrid_to_gcode(
@@ -2014,9 +2084,49 @@ class ObjectSurface(PathOp.ObjectOp):
             adaptive_params,
             bb_face,
             stock_face,
+            min_path_length=min_length,
         )
 
         return cmds
+
+    def _keepRestData(self, obj, masks, radius=0.0, c_rad=0.0):
+        """Keeps the heights, the tool and the machining masks of a Z-Level Hybrid
+        run for rest machining. The masks are where the tool's centre went on
+        each layer (surface_zlevel.cut_regions), at its height. No masks clear
+        them."""
+        obj.RestMasks = Part.makeCompound(masks) if masks else Part.Shape()
+        obj.RestStartDepth = obj.StartDepth.Value if masks else 0.0
+        obj.RestFinalDepth = obj.FinalDepth.Value if masks else 0.0
+        obj.RestStepDown = obj.StepDown.Value if masks else 0.0
+        obj.RestToolRadius = radius if masks else 0.0
+        obj.RestCornerRadius = c_rad if masks else 0.0
+
+    def _restSources(self, obj, job):
+        """What the Z-Level Hybrid operations before this one in the Job cut,
+        for rest machining. Only active ones in the same work plane count."""
+        from planar_surface_lab.generator import surface_zlevel
+
+        frame = PathUtil.workplaneForOp(obj)
+        operations = []
+        for op in job.Operations.Group:
+            base = PathDressup.baseOp(op)
+            if base.Name == obj.Name:
+                break
+            masks = getattr(base, "RestMasks", None)
+            if not getattr(base, "Active", False) or masks is None or masks.isNull():
+                continue
+            if not PathUtil.workplaneForOp(base).isSame(frame, 1e-9):
+                Path.Log.warning(
+                    f"Rest machining: '{base.Label}' is in another work plane and is not counted."
+                )
+                continue
+            operations.append((masks, base.RestToolRadius.Value, base.RestCornerRadius.Value))
+        if not operations:
+            Path.Log.warning(
+                "Rest machining: no Z-Level Hybrid operation before this one has cut anything. "
+                "Machining everything."
+            )
+        return surface_zlevel.rest_sources(operations)
 
     def _prepare_geometry(self, optimize_stl):
         """
@@ -2219,7 +2329,6 @@ class ObjectSurface(PathOp.ObjectOp):
         """
         names = self._FRAME_ATTRS + ("job", "model", "stock")
         saved = {name: getattr(self, name) for name in names if hasattr(self, name)}
-
         try:
             ready = bool(self._setBaseAndStock(obj, ignoreErrors=True))
             if ready:
@@ -2238,12 +2347,9 @@ class ObjectSurface(PathOp.ObjectOp):
         """*item* in the work plane frame, as ObjectOp.execute() wraps it for
         opExecute() (unchanged without a 3+2 rotation)."""
         matrix = getattr(self, "_geom_transform_matrix", None)
-
         if matrix is None or not getattr(item, "Shape", None):
             return item
-
         shape = item.Shape.copy().transformShape(matrix, False, False)
-
         return PathOp._TransformedShapeProxy(item, shape)
 
     def _previewGeometry(self, obj):
@@ -2265,7 +2371,6 @@ class ObjectSurface(PathOp.ObjectOp):
             tuple(matrix.A) if matrix is not None else None,
             obj.OptimizeMeshConversion,
         )
-
         if getattr(self, "_previewCache", (None,))[0] != key:
             models = self.model
             self.model = [self._toFrame(m) for m in models]
@@ -2274,7 +2379,6 @@ class ObjectSurface(PathOp.ObjectOp):
             finally:
                 self.model = models
             self._previewCache = (key, geometry)
-
         return self._previewCache[1]
 
     def previewRegions(self, obj):
@@ -2335,7 +2439,6 @@ class ObjectSurface(PathOp.ObjectOp):
             regions.append((boundaries.boundary_face, "region"))
         if boundaries.avoid_boundary is not None:
             regions.append((boundaries.avoid_boundary, "keepout"))
-
         return regions
 
     def previewMessages(self, obj):
@@ -2375,6 +2478,7 @@ class ObjectSurface(PathOp.ObjectOp):
 
         # Impose property limits
         self.opApplyPropertyLimits(obj)
+        self._keepRestData(obj, [])
 
         # Extract basic operation data
         strategy = obj.Strategy

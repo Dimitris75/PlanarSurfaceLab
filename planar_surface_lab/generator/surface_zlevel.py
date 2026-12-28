@@ -795,6 +795,7 @@ def zlevel_hybrid_stack(
     z_offset,
     wpc,
     start_z,
+    rest_sources=None,
 ):
     """Calculates a stack of 2D clearing areas using geometric slicing and Clipper Booleans.
 
@@ -818,6 +819,9 @@ def zlevel_hybrid_stack(
         z_offset: Vertical (Axial) distance to shift the final paths (mm).
         wpc: The Part.Circle workplane defining the 2D calculation plane.
         start_z: The Start Depth of the operation.
+        rest_sources: Rest machining: what previous operations cut (see
+            rest_sources()). Each layer then cuts only where they left
+            material. None machines everything.
 
     Returns:
         A list of tuples: (z_target, cut_area_shape, status).
@@ -952,11 +956,18 @@ def zlevel_hybrid_stack(
         if cut_area:
             total_shift = z_target + z_offset
 
-            final_cut = cut_area.copy()
-            final_cut.translate(FreeCAD.Vector(0, 0, total_shift))
+            work = cut_area
+            if rest_sources:
+                work = _rest_cut_area(
+                    wpc, cut_area, rest_sources, total_shift, tool_params["radius"]
+                )
 
-            # Store target G-code depth, calculated geometry, and metadata
-            stack.append((total_shift, final_cut, status))
+            if work:
+                final_cut = work.copy()
+                final_cut.translate(FreeCAD.Vector(0, 0, total_shift))
+
+                # Store target G-code depth, calculated geometry, and metadata
+                stack.append((total_shift, final_cut, status))
 
             # Update Persistent Mask (strictly model silhouette to keep pockets open)
             all_prev_comp = _update_machining_mask(
@@ -1329,6 +1340,155 @@ def _update_machining_mask(wpc, all_prev_comp, current_silhouette, status, floor
 
 
 # ---------------------------------------------------------------------------
+# Rest machining
+# ---------------------------------------------------------------------------
+
+REST_BAND = 0.02  # Half width of the band a contour-only layer keeps (mm)
+REST_MIN = 0.05  # Material left thinner than this is no rest (mm)
+REST_MIN_PATH = 0.1  # Shortest contour a rest layer cuts (mm): corners are short
+
+
+def _offset(wpc, shapes, offset):
+    """The union of the shapes, offset; None when nothing is left."""
+    engine = Path.Area()
+    engine.setPlane(wpc)
+    for shape in shapes:
+        engine.add(shape)
+    engine.setParams(Offset=offset)
+    try:
+        result = engine.getShape()
+    except Exception as e:
+        Path.Log.debug(f"Rest machining: offset failed ({e}).")
+        return None
+    return result if result and not result.isNull() and result.Faces else None
+
+
+def _flat(shape):
+    flat = shape.copy()
+    flat.translate(FreeCAD.Vector(0, 0, -flat.BoundBox.ZMin))
+    return flat
+
+
+def cut_regions(stack, pattern_name, is_adaptive, clear_planar_only, ignore_outer, min_length):
+    """
+    What each layer of the stack really cut, as tool-centre areas at the
+    layer's height: the masks kept for rest machining. Follows
+    zlevel_hybrid_to_gcode: a cleared layer covers its whole cut area, a
+    contour-only layer a thin band along the contours it follows.
+    """
+    wpc = Part.makeCircle(1.0)
+    regions = []
+    for z, cut_area, status in stack:
+        if not cut_area or cut_area.isNull() or not cut_area.Wires:
+            continue
+        cleared = is_adaptive or (
+            pattern_name != "None" and (not clear_planar_only or status in ("Mixed", "Extra"))
+        )
+        if cleared:
+            regions.extend(cut_area.Faces)
+            continue
+        start = 1 if ignore_outer and status != "Extra" else 0
+        for wire in cut_area.Wires[start:]:
+            if not wire.isClosed() or wire.Length < min_length:
+                continue
+            face = Part.Face(_flat(wire))
+            outer = _offset(wpc, [face], REST_BAND)
+            if outer is None:
+                continue
+            band = Path.Area()
+            band.setPlane(wpc)
+            band.add(outer)
+            inner = _offset(wpc, [face], -REST_BAND)
+            if inner is not None:
+                band.add(inner, op=1)
+            try:
+                band = band.getShape()
+            except Exception as e:
+                Path.Log.debug(f"Rest machining: no contour band at Z={z:.3f} ({e}).")
+                continue
+            band.translate(FreeCAD.Vector(0, 0, z))
+            regions.extend(band.Faces)
+    return regions
+
+
+def rest_sources(operations):
+    """
+    The cut of previous operations, ready for zlevel_hybrid_stack.
+    operations: (masks, tool radius, corner radius) each, the masks as kept
+    by cut_regions. Returns [(z, flat masks, radius, corner radius)].
+    """
+    sources = []
+    for masks, radius, c_rad in operations:
+        layers = {}
+        for face in masks.Faces:
+            layers.setdefault(round(face.BoundBox.ZMin, 6), []).append(_flat(face))
+        sources.extend((z, faces, radius, c_rad) for z, faces in layers.items())
+    return sources
+
+
+def _reach(radius, c_rad, height):
+    """How far from its axis a bull nose tool cuts, height above its tip."""
+    if height >= c_rad:
+        return radius
+    return (radius - c_rad) + math.sqrt(c_rad**2 - (c_rad - height) ** 2)
+
+
+def _rest_cut_area(wpc, cut_area, sources, z, radius):
+    """
+    The part of a layer's cut area (tool centres, at Z = 0) that reaches
+    material the previous operations left at height z, or None.
+
+    A previous layer at z_i <= z cleared its masks, grown by its tool's
+    reach at z - z_i. What this tool would cut, less that, is the rest;
+    slivers thinner than REST_MIN are left. This tool's centres within its
+    radius of the rest cut it.
+    """
+    if cut_area.isNull() or not cut_area.Faces:
+        return None
+    cleared = []
+    for z_i, faces, src_radius, c_rad in sources:
+        if z_i <= z + GEOMETRY_TOLERANCE:
+            grown = _offset(wpc, faces, _reach(src_radius, c_rad, z - z_i))
+            if grown is not None:
+                cleared.append(grown)
+
+    reach = _offset(wpc, [cut_area], radius)
+    if reach is None:
+        return None
+    engine = Path.Area()
+    engine.setPlane(wpc)
+    engine.add(reach)
+    for shape in cleared:
+        engine.add(shape, op=1)  # Difference
+    try:
+        remaining = engine.getShape()
+    except Exception as e:
+        Path.Log.warning(f"Rest machining failed at Z={z:.3f}: machining the whole layer ({e}).")
+        return cut_area
+    if not remaining or remaining.isNull() or not remaining.Faces:
+        return None
+
+    # Opening: drop the slivers, then grow by the tool radius
+    remaining = _offset(wpc, [remaining], -REST_MIN / 2.0)
+    if remaining is None:
+        return None
+    near = _offset(wpc, [remaining], REST_MIN / 2.0 + radius)
+    if near is None:
+        return None
+
+    engine = Path.Area()
+    engine.setPlane(wpc)
+    engine.add(cut_area)
+    engine.add(near, op=2)  # Intersection
+    try:
+        rest = engine.getShape()
+    except Exception as e:
+        Path.Log.warning(f"Rest machining failed at Z={z:.3f}: machining the whole layer ({e}).")
+        return cut_area
+    return rest if rest and not rest.isNull() and rest.Faces else None
+
+
+# ---------------------------------------------------------------------------
 # G-code generation
 # ---------------------------------------------------------------------------
 
@@ -1347,6 +1507,7 @@ def zlevel_hybrid_to_gcode(
     adaptive_params,
     bb_face,
     stock_face=None,
+    min_path_length=None,
 ):
     """Converts the geometry stack into G-code Path Commands.
 
@@ -1375,6 +1536,7 @@ def zlevel_hybrid_to_gcode(
         stock_face: A Part.Face with the 2D outline of the real job stock. Adaptive2d
             treats everything outside the stock it is given as air, so this must be
             the real material outline, not the machining boundary.
+        min_path_length: Shortest closed contour cut (mm). None: one tool diameter.
 
     Returns:
         A list of Path.Command objects (G-code).
@@ -1386,7 +1548,9 @@ def zlevel_hybrid_to_gcode(
 
     tool_diam = radius * 2
     vert_rapid = feed_params.get("vertRapid", 0.0)
-    min_path_length = tool_diam
+    # Shorter contours are left out (one tool diameter unless given)
+    if min_path_length is None:
+        min_path_length = tool_diam
     min_adaptive_area = math.pi * (radius**2)
 
     # Extract heights
