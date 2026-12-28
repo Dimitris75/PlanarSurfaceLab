@@ -728,7 +728,15 @@ def _get_fused_floor_geometry(
             if overhang:
                 grown = Part.makeCompound(overhang)
                 if tool_radius > 0.0:
-                    grown = grown.makeOffset2D(tool_radius, join=0)
+                    grown = grown.removeSplitter()
+                    offset_engine = Path.Area()
+                    offset_engine.add(grown)
+                    offset_engine.setParams(Offset=tool_radius, Fill=2, Coplanar=0)
+                    try:
+                        grown = offset_engine.getShape()
+                    except Exception as e:
+                        Path.Log.debug(f"Z-Level floors: overhang offset failed at Z={z:.3f} ({e}).")
+                        grown = grown.makeOffset2D(tool_radius, join=0)
                 res = res.cut(grown)
         visible = [f for f in res.Faces if f.Area > 0.01]
         if visible:
