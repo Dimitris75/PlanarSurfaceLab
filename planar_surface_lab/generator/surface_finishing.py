@@ -282,9 +282,11 @@ def _is_fillet_by_curvature(face, min_curvature, flatness, samples, coverage):
     Curvature test for faces without an analytic fillet type (B-splines,
     swept or variable-radius blends).
 
-    A fillet is tightly curved in one direction (across the blend) and nearly
-    straight in the other (along it): |k_max| >= min_curvature and
-    |k_min| <= flatness * |k_max| at enough sample points.
+    A fillet is tightly curved in one direction (across the blend) and less
+    curved in the other (along it): |k_max| >= min_curvature and
+    |k_min| <= flatness * |k_max| at enough sample points. Along a curved
+    edge a fillet is the B-spline form of a torus, curved both ways (STEP
+    files often write it so), which the flatness must let through.
     """
 
     def qualifies(k1, k2):
@@ -393,7 +395,7 @@ def _is_corner_blend(face, fillet_edge_keys, min_curvature, samples, coverage):
 
 
 def split_fillet_faces(
-    faces, max_radius=10.0, samples=3, coverage=0.75, flatness=0.2, include_concave=True
+    faces, max_radius=10.0, samples=3, coverage=0.75, flatness=0.5, include_concave=True
 ):
     """
     Splits faces into fillets (blends, including their corner patches) and
@@ -417,7 +419,9 @@ def split_fillet_faces(
         samples (int): Curvature grid resolution per parametric direction.
         coverage (float): Fraction of curvature samples that must qualify.
         flatness (float): Max ratio of the lower to the higher principal
-            curvature for a sample to count as fillet-like.
+            curvature for a sample to count as fillet-like. 0.5 takes a
+            fillet along an edge curved down to about twice its radius (a
+            torus fillet in B-spline form) and leaves domes out (1.0).
         include_concave (bool): False leaves concave (inside) fillets and
             their corners in other_faces, so only convex roundovers get
             fillet passes.
